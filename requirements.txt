@@ -1,0 +1,9 @@
+kivy==2.3.1
+kivymd==1.2.0
+pillow
+cython
+buildozer
+arabic-reshaper==3.0.0     # شکل‌دهی حروف فارسی برای HUD (فاز ۱)
+python-bidi==0.4.2         # راست‌به‌چپ‌سازی متن فارسی (فاز ۱)
+ffpyplayer>=4.5.0            # بک‌اند صوتی Kivy 2.3 روی دسکتاپ (اندروید: داخلی p4a)
+six                          # وابستگی python-bidi 0.4.2

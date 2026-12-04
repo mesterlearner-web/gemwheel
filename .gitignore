@@ -1,0 +1,24 @@
+# --- ساخت اندروید
+.buildozer/
+bin/
+
+# --- پایتون / تست
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# --- امضا: هرگز در Git نگذارید
+*.keystore
+*.jks
+
+# --- داده محلی بازیکن (روی دستگاه ساخته می‌شود)
+data/save.json
+data/save.json.tmp
+
+# --- سیستم‌عامل / ویرایشگر
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

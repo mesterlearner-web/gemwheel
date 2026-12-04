@@ -1,0 +1,166 @@
+name: Android Build
+
+# push روی main/master → APK دیباگ | تگ v* → AAB امضاشده | اجرای دستی (Run workflow) → انتخابی
+# خروجی: صفحه همان اجرا (Actions → اجرا → پایین صفحه «Artifacts»)، نه داخل مخزن.
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "نوع ساخت"
+        type: choice
+        options: [debug, release]
+        default: debug
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # تست‌ها اطلاعاتی‌اند و ساخت APK را متوقف نمی‌کنند (محیط GL آن‌ها روی CI هنوز راستی‌آزمایی نشده).
+  tests:
+    name: Tests (informational)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: System packages (headless OpenGL for Kivy)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgl1 libgl1-mesa-dri libegl1 libmtdev1 libsdl2-dev
+      - name: Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+      - name: Run tests
+        env:
+          KIVY_NO_ARGS: "1"
+          KIVY_NO_CONSOLELOG: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: xvfb-run -a python -m pytest -q
+
+  build:
+    name: Build (${{ github.ref_type == 'tag' && 'release' || inputs.build_type || 'debug' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      BUILD_MODE: ${{ (github.ref_type == 'tag' || inputs.build_type == 'release') && 'release' || 'debug' }}
+      BUILDOZER_WARN_ON_ROOT: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check project layout
+        run: |
+          ls -la
+          if [ ! -f buildozer.spec ] || [ ! -f main.py ]; then
+            echo "::error::buildozer.spec/main.py در ریشه مخزن نیستند. پروژه باید «بازشده» در ریشه باشد (نه فایل zip، نه داخل یک زیرپوشه)."
+            exit 1
+          fi
+
+      # طبق مستندات رسمی buildozer: p4a develop (لازم برای API 36 / گوگل پلی) پایتون ۳.۱۴ می‌خواهد
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git zip unzip autoconf libtool pkg-config zlib1g-dev \
+            libncurses5-dev libncursesw5-dev libtinfo6 cmake libffi-dev libssl-dev \
+            automake autopoint gettext ccache
+
+      - name: Rust toolchain (required by the p4a develop docs)
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl -sSf https://sh.rustup.rs | sh -s -- -y
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustc --version || "$HOME/.cargo/bin/rustc" --version
+
+      - name: Cache Buildozer (SDK/NDK/p4a)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            .buildozer
+          key: buildozer-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          restore-keys: buildozer-${{ runner.os }}-
+
+      - name: Install Buildozer
+        run: |
+          python -m pip install --upgrade pip
+          pip install git+https://github.com/kivy/buildozer
+          pip install legacy-cgi setuptools "cython==0.29.34" virtualenv
+
+      - name: Prepare release signing
+        if: env.BUILD_MODE == 'release'
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEYSTORE_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWD }}
+        run: |
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KS_ALIAS" ]; then
+            echo "::error::Secretهای امضا (ANDROID_KEYSTORE / _PASSWD / _ALIAS) تنظیم نشده‌اند — docs/signing.md. برای تست از build_type=debug استفاده کنید."
+            exit 1
+          fi
+          KS_PATH="$RUNNER_TEMP/release.keystore"
+          echo "$KS_B64" | base64 -d > "$KS_PATH"
+          {
+            echo "P4A_RELEASE_KEYSTORE=$KS_PATH"
+            echo "P4A_RELEASE_KEYSTORE_PASSWD=$KS_PASS"
+            echo "P4A_RELEASE_KEYALIAS=$KS_ALIAS"
+            echo "P4A_RELEASE_KEYALIAS_PASSWD=${KEY_PASS:-$KS_PASS}"
+          } >> "$GITHUB_ENV"
+
+      - name: Build
+        run: buildozer -v android ${{ env.BUILD_MODE }}
+
+      - name: Verify signature (release)
+        if: env.BUILD_MODE == 'release'
+        run: |
+          set -e
+          ls -la bin/
+          for f in bin/*.aab; do
+            jarsigner -verify -verbose -certs "$f" | tee /tmp/verify.txt | tail -n 5
+            grep -q "jar verified" /tmp/verify.txt
+            echo "امضا تأیید شد: $f"
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Android build — ${BUILD_MODE}"
+            echo ""
+            echo "فایل خروجی در بخش **Artifacts** پایین همین صفحه است (نه داخل مخزن)."
+            echo ""
+            echo '```'
+            ls -la bin/ 2>/dev/null || echo "bin/ ساخته نشد — لاگ مرحله Build را ببینید"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemwheel-${{ env.BUILD_MODE }}
+          path: |
+            bin/*.aab
+            bin/*.apk
+          if-no-files-found: error
+          retention-days: 30
